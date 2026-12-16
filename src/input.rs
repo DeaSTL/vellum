@@ -1,7 +1,7 @@
 //! Single-line UTF-8 char-safe text input state with caret movement,
 //! readline chords (`Ctrl+A/E/U/K/W/V`), and clipboard paste integration.
 
-use crate::wayland::{
+use crate::event::{
     KEY_A, KEY_BACKSPACE, KEY_DELETE, KEY_E, KEY_END, KEY_HOME, KEY_K, KEY_LEFT, KEY_RIGHT, KEY_U,
     KEY_V, KEY_W, Modifiers,
 };

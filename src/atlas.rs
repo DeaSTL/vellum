@@ -3,12 +3,12 @@
 //! Linux `eventfd` completion signaling.
 
 use crate::video;
+use crate::waker::{Waker, WakerSender};
 use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::ImageFormat;
 use image::codecs::jpeg::JpegEncoder;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::c_void;
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::os::fd::RawFd;
@@ -122,7 +122,7 @@ pub struct ThumbAtlas {
 
     queue: Arc<(Mutex<WorkerQueue>, Condvar)>,
     results: Arc<Mutex<DecodeResults>>,
-    event_fd: RawFd,
+    waker: Waker,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -136,10 +136,7 @@ impl ThumbAtlas {
         cache_dir: Option<PathBuf>,
         on_idle_trim: Option<fn()>,
     ) -> io::Result<Self> {
-        let event_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        if event_fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let waker = Waker::new()?;
 
         let cache_dir = cache_dir.map(Arc::new);
         let queue = Arc::new((
@@ -156,10 +153,10 @@ impl ThumbAtlas {
             let q = Arc::clone(&queue);
             let res = Arc::clone(&results);
             let cdir = cache_dir.as_ref().map(Arc::clone);
-            let efd = event_fd;
+            let tx = waker.sender();
             match thread::Builder::new()
                 .name(format!("{thread_prefix}-{idx}"))
-                .spawn(move || worker_loop(q, res, efd, cdir, on_idle_trim))
+                .spawn(move || worker_loop(q, res, tx, cdir, on_idle_trim))
             {
                 Ok(handle) => workers.push(handle),
                 Err(e) => {
@@ -171,9 +168,6 @@ impl ThumbAtlas {
                     }
                     for w in workers {
                         let _ = w.join();
-                    }
-                    unsafe {
-                        libc::close(event_fd);
                     }
                     return Err(e);
                 }
@@ -188,25 +182,18 @@ impl ThumbAtlas {
             last_frame: 0,
             queue,
             results,
-            event_fd,
+            waker,
             workers,
         })
     }
 
     pub fn event_fd(&self) -> RawFd {
-        self.event_fd
+        self.waker.raw_fd()
     }
 
-    /// Reads and resets the `eventfd` readiness counter after `epoll` wakes up.
+    /// Reads and resets the waker readiness state after the reactor wakes up.
     pub fn drain_eventfd(&self) {
-        let mut val: u64 = 0;
-        unsafe {
-            libc::read(
-                self.event_fd,
-                (&mut val as *mut u64).cast::<c_void>(),
-                std::mem::size_of::<u64>(),
-            );
-        }
+        self.waker.drain();
     }
 
     /// Looks up cached tile metadata (UVs + decoded pixel size) for `key` and bumps its LRU timestamp.
@@ -384,9 +371,6 @@ impl Drop for ThumbAtlas {
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
-        unsafe {
-            libc::close(self.event_fd);
-        }
     }
 }
 
@@ -416,7 +400,7 @@ pub fn slot_uv(x: u32, y: u32) -> [f32; 4] {
 fn worker_loop(
     queue: Arc<(Mutex<WorkerQueue>, Condvar)>,
     results: Arc<Mutex<DecodeResults>>,
-    event_fd: RawFd,
+    waker: WakerSender,
     cache_dir: Option<Arc<PathBuf>>,
     on_idle_trim: Option<fn()>,
 ) {
@@ -459,14 +443,7 @@ fn worker_loop(
             let mut res = results.lock().unwrap_or_else(|p| p.into_inner());
             push_decoded_result(&mut res, DecodedTile { key: job.key, tile });
         }
-        let one: u64 = 1;
-        unsafe {
-            libc::write(
-                event_fd,
-                (&one as *const u64).cast::<c_void>(),
-                std::mem::size_of::<u64>(),
-            );
-        }
+        waker.wake();
     }
 }
 

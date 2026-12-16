@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "macos"))]
 use std::process::Command;
 use std::sync::Arc;
 use swash::scale::image::{Content, Image};
@@ -153,6 +154,7 @@ pub struct TextEngine {
     fallback_keys: HashMap<(PathBuf, u32), u16>,
     fallbacks: Vec<FallbackFont>,
     missing_chars: HashSet<(char, bool)>,
+    #[cfg(not(target_os = "macos"))]
     fc_match_path: Option<Option<PathBuf>>,
     dirty_y_min: u32,
     dirty_y_max: u32,
@@ -161,6 +163,7 @@ pub struct TextEngine {
     pub dirty: bool,
 }
 
+#[cfg(not(target_os = "macos"))]
 fn find_fc_match() -> Option<PathBuf> {
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
@@ -294,6 +297,7 @@ impl TextEngine {
             fallback_keys: HashMap::new(),
             fallbacks: Vec::new(),
             missing_chars: HashSet::new(),
+            #[cfg(not(target_os = "macos"))]
             fc_match_path: None,
             dirty_y_min: u32::MAX,
             dirty_y_max: 0,
@@ -391,6 +395,7 @@ impl TextEngine {
         res
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn fc_match_bin(&mut self) -> Option<&Path> {
         if self.fc_match_path.is_none() {
             self.fc_match_path = Some(find_fc_match());
@@ -398,6 +403,71 @@ impl TextEngine {
         self.fc_match_path.as_ref().and_then(|p| p.as_deref())
     }
 
+    #[cfg(target_os = "macos")]
+    fn load_system_fallback(&mut self, face: FontFace, ch: char) -> Option<(u16, GlyphId)> {
+        if self.fallbacks.len() >= MAX_FALLBACK_FONTS {
+            return None;
+        }
+        let is_mono = matches!(
+            face,
+            FontFace::Mono
+                | FontFace::MonoBold
+                | FontFace::MonoItalic
+                | FontFace::MonoBoldItalic
+        );
+        const MAC_FALLBACKS: &[&str] = &[
+            "/System/Library/Fonts/Menlo.ttc",
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Apple Symbols.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+        ];
+        for path_str in MAC_FALLBACKS {
+            let path = PathBuf::from(path_str);
+            let key = (path.clone(), 0u32);
+            if let Some(&existing_id) = self.fallback_keys.get(&key) {
+                let Some(font) = font_ref_from(&self.fallbacks, existing_id) else {
+                    continue;
+                };
+                let gid = font.charmap().map(ch);
+                if gid != 0 {
+                    return Some((existing_id, gid));
+                }
+                continue;
+            }
+            let (file, already_mapped) = if let Some(existing) = self.mapped_files.get(&path) {
+                (Arc::clone(existing), true)
+            } else {
+                let Some(mapped) = MappedFile::open(&path) else {
+                    continue;
+                };
+                (Arc::new(mapped), false)
+            };
+            let Some(font) = FontRef::from_index(file.bytes(), 0) else {
+                continue;
+            };
+            let gid = font.charmap().map(ch);
+            if gid == 0 {
+                continue;
+            }
+            let font_id = BUNDLED_COUNT.checked_add(u16::try_from(self.fallbacks.len()).ok()?)?;
+            if !already_mapped {
+                self.mapped_files.insert(path, Arc::clone(&file));
+            }
+            self.fallbacks.push(FallbackFont {
+                file,
+                index: 0,
+                mono: is_mono,
+            });
+            self.fallback_keys.insert(key, font_id);
+            return Some((font_id, gid));
+        }
+        None
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn load_system_fallback(&mut self, face: FontFace, ch: char) -> Option<(u16, GlyphId)> {
         if self.fallbacks.len() >= MAX_FALLBACK_FONTS {
             return None;

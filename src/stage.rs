@@ -1,11 +1,11 @@
 //! Off-thread `eventfd`-driven full-resolution image loader and real-time
 //! streaming video player backing the Vulkan stage texture (`KIND_STAGE`).
 
-use crate::vulkan::{STAGE_MAX_PIXELS, STAGE_TEX_DIM};
+use crate::gpu::{STAGE_MAX_PIXELS, STAGE_TEX_DIM};
+use crate::waker::{Waker, WakerSender};
 use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use std::collections::VecDeque;
-use std::ffi::c_void;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::os::fd::RawFd;
@@ -149,16 +149,13 @@ struct WorkerState {
 pub struct StageLoader {
     state: Arc<(Mutex<WorkerState>, Condvar)>,
     events: Arc<Mutex<VecDeque<StageEvent>>>,
-    event_fd: RawFd,
+    waker: Waker,
     worker: Option<JoinHandle<()>>,
 }
 
 impl StageLoader {
     pub fn new(on_idle_trim: Option<fn()>) -> io::Result<Self> {
-        let event_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        if event_fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let waker = Waker::new()?;
 
         let state = Arc::new((
             Mutex::new(WorkerState {
@@ -179,41 +176,26 @@ impl StageLoader {
 
         let st = Arc::clone(&state);
         let ev = Arc::clone(&events);
-        let handle = match thread::Builder::new()
+        let tx = waker.sender();
+        let handle = thread::Builder::new()
             .name("vellum-stage".to_owned())
-            .spawn(move || worker_loop(st, ev, event_fd, on_idle_trim))
-        {
-            Ok(h) => h,
-            Err(e) => {
-                unsafe {
-                    libc::close(event_fd);
-                }
-                return Err(e);
-            }
-        };
+            .spawn(move || worker_loop(st, ev, tx, on_idle_trim))?;
 
         Ok(Self {
             state,
             events,
-            event_fd,
+            waker,
             worker: Some(handle),
         })
     }
 
     pub fn event_fd(&self) -> RawFd {
-        self.event_fd
+        self.waker.raw_fd()
     }
 
-    /// Reads and resets the `eventfd` readiness counter after `epoll` wakes up.
+    /// Reads and resets the waker readiness state after the reactor wakes up.
     pub fn drain_eventfd(&self) {
-        let mut val: u64 = 0;
-        unsafe {
-            libc::read(
-                self.event_fd,
-                (&mut val as *mut u64).cast::<c_void>(),
-                std::mem::size_of::<u64>(),
-            );
-        }
+        self.waker.drain();
     }
 
     /// Cancels any running image/video task and decodes a full-resolution image off-thread.
@@ -357,9 +339,6 @@ impl Drop for StageLoader {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
-        unsafe {
-            libc::close(self.event_fd);
-        }
     }
 }
 
@@ -452,18 +431,7 @@ fn image_cache_key(path: &Path) -> Option<ImageCacheKey> {
     Some((path.to_path_buf(), mtime_secs, meta.len()))
 }
 
-fn signal_eventfd(event_fd: RawFd) {
-    let one: u64 = 1;
-    unsafe {
-        libc::write(
-            event_fd,
-            (&one as *const u64).cast::<c_void>(),
-            std::mem::size_of::<u64>(),
-        );
-    }
-}
-
-fn push_event(events: &Mutex<VecDeque<StageEvent>>, event_fd: RawFd, event: StageEvent) {
+fn push_event(events: &Mutex<VecDeque<StageEvent>>, waker: &WakerSender, event: StageEvent) {
     {
         let mut guard = events.lock().unwrap_or_else(|p| p.into_inner());
         match event {
@@ -482,7 +450,7 @@ fn push_event(events: &Mutex<VecDeque<StageEvent>>, event_fd: RawFd, event: Stag
             other => guard.push_back(other),
         }
     }
-    signal_eventfd(event_fd);
+    waker.wake();
 }
 
 fn is_epoch_current(state: &(Mutex<WorkerState>, Condvar), my_epoch: u64) -> bool {
@@ -493,7 +461,7 @@ fn is_epoch_current(state: &(Mutex<WorkerState>, Condvar), my_epoch: u64) -> boo
 fn worker_loop(
     state: Arc<(Mutex<WorkerState>, Condvar)>,
     events: Arc<Mutex<VecDeque<StageEvent>>>,
-    event_fd: RawFd,
+    waker: WakerSender,
     on_idle_trim: Option<fn()>,
 ) {
     let mut resizer = Resizer::new();
@@ -547,7 +515,7 @@ fn worker_loop(
                     run_image(
                         &state,
                         &events,
-                        event_fd,
+                        &waker,
                         &mut resizer,
                         &mut cache,
                         my_epoch,
@@ -565,7 +533,7 @@ fn worker_loop(
                     run_video(
                         &state,
                         &events,
-                        event_fd,
+                        &waker,
                         my_epoch,
                         generation,
                         &path,
@@ -617,7 +585,7 @@ fn run_prefetch(
 fn run_image(
     state: &(Mutex<WorkerState>, Condvar),
     events: &Mutex<VecDeque<StageEvent>>,
-    event_fd: RawFd,
+    waker: &WakerSender,
     resizer: &mut Resizer,
     cache: &mut ImageLru,
     my_epoch: u64,
@@ -631,7 +599,7 @@ fn run_image(
         if is_epoch_current(state, my_epoch) {
             push_event(
                 events,
-                event_fd,
+                waker,
                 StageEvent::Frame(StageFrame {
                     generation,
                     width,
@@ -658,7 +626,7 @@ fn run_image(
             if is_epoch_current(state, my_epoch) {
                 push_event(
                     events,
-                    event_fd,
+                    waker,
                     StageEvent::Frame(StageFrame {
                         generation,
                         width,
@@ -676,7 +644,7 @@ fn run_image(
             if is_epoch_current(state, my_epoch) {
                 push_event(
                     events,
-                    event_fd,
+                    waker,
                     StageEvent::Failed {
                         generation,
                         message,
@@ -813,7 +781,7 @@ fn probe_video_dims(path: &Path) -> Option<(u32, u32)> {
 fn run_video(
     state: &(Mutex<WorkerState>, Condvar),
     events: &Mutex<VecDeque<StageEvent>>,
-    event_fd: RawFd,
+    waker: &WakerSender,
     my_epoch: u64,
     generation: u64,
     path: &Path,
@@ -827,7 +795,7 @@ fn run_video(
             if is_epoch_current(state, my_epoch) {
                 push_event(
                     events,
-                    event_fd,
+                    waker,
                     StageEvent::Failed {
                         generation,
                         message: "video path is not a regular file".to_owned(),
@@ -840,7 +808,7 @@ fn run_video(
             if is_epoch_current(state, my_epoch) {
                 push_event(
                     events,
-                    event_fd,
+                    waker,
                     StageEvent::Failed {
                         generation,
                         message: "video file is empty".to_owned(),
@@ -853,7 +821,7 @@ fn run_video(
             if is_epoch_current(state, my_epoch) {
                 push_event(
                     events,
-                    event_fd,
+                    waker,
                     StageEvent::Failed {
                         generation,
                         message: format!("stat video: {e}"),
@@ -876,7 +844,7 @@ fn run_video(
     let Some((src_w, src_h)) = raw_dims else {
         push_event(
             events,
-            event_fd,
+            waker,
             StageEvent::Failed {
                 generation,
                 message: "failed to probe video dimensions".to_owned(),
@@ -927,7 +895,7 @@ fn run_video(
                 if is_epoch_current(state, my_epoch) {
                     push_event(
                         events,
-                        event_fd,
+                        waker,
                         StageEvent::Failed {
                             generation,
                             message: format!("spawn ffmpeg: {e}"),
@@ -944,7 +912,7 @@ fn run_video(
             if is_epoch_current(state, my_epoch) {
                 push_event(
                     events,
-                    event_fd,
+                    waker,
                     StageEvent::Failed {
                         generation,
                         message: "ffmpeg stdout unavailable".to_owned(),
@@ -990,7 +958,7 @@ fn run_video(
             let pts_secs = current_seek + (frame_index as f64) / VIDEO_FPS;
             push_event(
                 events,
-                event_fd,
+                waker,
                 StageEvent::Frame(StageFrame {
                     generation,
                     width: vw,
@@ -1074,13 +1042,13 @@ fn run_video(
                     current_seek = 0.0;
                     continue;
                 }
-                push_event(events, event_fd, StageEvent::Ended { generation });
+                push_event(events, waker, StageEvent::Ended { generation });
                 wait_until_epoch_changes(state, my_epoch);
                 return;
             }
             push_event(
                 events,
-                event_fd,
+                waker,
                 StageEvent::Failed {
                     generation,
                     message: "ffmpeg produced no video frames".to_owned(),
@@ -1095,7 +1063,7 @@ fn run_video(
             continue;
         }
 
-        push_event(events, event_fd, StageEvent::Ended { generation });
+        push_event(events, waker, StageEvent::Ended { generation });
         wait_until_epoch_changes(state, my_epoch);
         return;
     }

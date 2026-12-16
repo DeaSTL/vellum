@@ -10,7 +10,7 @@ use crate::prim::{DrawList, rgba};
 use crate::style::{FONT_META, FONT_MICRO, R_NONE, baseline_center};
 use crate::text::{FontFace, TextEngine};
 use crate::theme::{Palette, to_u32, with_alpha};
-use crate::wayland::{
+use crate::event::{
     KEY_A, KEY_BACKSPACE, KEY_DELETE, KEY_DOWN, KEY_E, KEY_END, KEY_ENTER, KEY_ESC, KEY_HOME,
     KEY_KPENTER, KEY_LEFT, KEY_N, KEY_P, KEY_RIGHT, KEY_TAB, KEY_U, KEY_UP, KEY_W, Modifiers,
 };

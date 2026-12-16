@@ -16,12 +16,10 @@ use std::ffi::{CStr, c_void};
 const VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uber.vert.spv"));
 const FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uber.frag.spv"));
 
-pub const MAX_PRIMS: usize = 65536;
-pub const TILE_ATLAS_DIM: u32 = 4096;
-pub const STAGE_TEX_DIM: u32 = 1920;
-pub const STAGE_MAX_PIXELS: usize = 1920 * 1200;
-pub const MAX_TILE_UPLOADS_PER_FRAME: usize = 16;
-pub const GLYPH_STAGING_ROWS: u32 = ATLAS_DIM;
+pub use crate::gpu::{
+    GLYPH_STAGING_ROWS, MAX_PRIMS, MAX_TILE_UPLOADS_PER_FRAME, STAGE_MAX_PIXELS, STAGE_TEX_DIM,
+    TILE_ATLAS_DIM, stage_uv,
+};
 const GLYPH_STAGING_BYTES: usize = (ATLAS_DIM * GLYPH_STAGING_ROWS) as usize;
 const MAX_FRAMES: usize = 2;
 #[cfg(feature = "media")]
@@ -29,20 +27,6 @@ const MAX_PENDING_TILE_UPLOADS: usize = crate::atlas::MAX_SLOTS;
 const TILE_BYTES: usize = 160 * 160 * 4;
 const TILE_STAGING_SLICE_BYTES: usize = MAX_TILE_UPLOADS_PER_FRAME * TILE_BYTES;
 const STAGE_STAGING_BYTES: usize = STAGE_MAX_PIXELS * 4;
-
-/// Returns half-texel-inset UV coordinates into the `STAGE_TEX_DIM × STAGE_TEX_DIM`
-/// stage texture for a frame uploaded at `(0, 0, w, h)`. Safe when `w == 1 || h == 1`.
-#[inline]
-pub fn stage_uv(w: u32, h: u32) -> [f32; 4] {
-    let w = w.clamp(1, STAGE_TEX_DIM);
-    let h = h.clamp(1, STAGE_TEX_DIM);
-    let inv = 1.0 / STAGE_TEX_DIM as f32;
-    let u0 = 0.5 * inv;
-    let v0 = 0.5 * inv;
-    let u1 = (w as f32 - 0.5).max(0.5) * inv;
-    let v1 = (h as f32 - 0.5).max(0.5) * inv;
-    [u0, v0, u1, v1]
-}
 
 struct TileUpload {
     x: u32,

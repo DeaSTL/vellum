@@ -2,7 +2,9 @@
 //! subprocess execution with hard poll timeouts so stalled clipboard owners
 //! never freeze the UI event loop or leave zombie processes.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
+#[cfg(not(target_os = "macos"))]
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -99,35 +101,56 @@ pub fn run_command_with_timeout(
     }
 }
 
-/// Reads current Wayland clipboard plain text via `wl-paste --no-newline --type text/plain`
-/// with a hard 500ms poll timeout and 4 MiB byte cap so a stalled clipboard owner
-/// cannot freeze the UI loop.
-pub fn read_wayland_clipboard() -> Option<String> {
-    let mut cmd = Command::new("wl-paste");
-    cmd.args(["--no-newline", "--type", "text/plain"]);
-    let bytes = run_command_with_timeout(&mut cmd, CLIPBOARD_READ_TIMEOUT, CLIPBOARD_MAX_BYTES)?;
-    String::from_utf8(bytes).ok()
+/// Reads current system clipboard plain text (`wl-paste` on Linux, `NSPasteboard` on macOS).
+pub fn read_clipboard() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_window::read_pasteboard()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut cmd = Command::new("wl-paste");
+        cmd.args(["--no-newline", "--type", "text/plain"]);
+        let bytes = run_command_with_timeout(&mut cmd, CLIPBOARD_READ_TIMEOUT, CLIPBOARD_MAX_BYTES)?;
+        String::from_utf8(bytes).ok()
+    }
 }
 
-/// Writes plain text to the Wayland clipboard via `wl-copy` on a detached background
-/// reaper thread so copy actions never stall the UI loop and never leave zombie children.
-pub fn write_wayland_clipboard(text: &str) {
-    let owned = text.to_owned();
-    let _ = std::thread::Builder::new()
-        .name("wl-copy".to_owned())
-        .spawn(move || {
-            if let Ok(mut child) = Command::new("wl-copy")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(owned.as_bytes());
+/// Writes plain text to the system clipboard (`wl-copy` on Linux, `NSPasteboard` on macOS).
+pub fn write_clipboard(text: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_window::write_pasteboard(text);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let owned = text.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("wl-copy".to_owned())
+            .spawn(move || {
+                if let Ok(mut child) = Command::new("wl-copy")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(owned.as_bytes());
+                    }
+                    let _ = child.wait();
                 }
-                let _ = child.wait();
-            }
-        });
+            });
+    }
+}
+
+/// Backwards-compatible alias for [`read_clipboard`].
+pub fn read_wayland_clipboard() -> Option<String> {
+    read_clipboard()
+}
+
+/// Backwards-compatible alias for [`write_clipboard`].
+pub fn write_wayland_clipboard(text: &str) {
+    write_clipboard(text);
 }
 
 #[cfg(test)]
